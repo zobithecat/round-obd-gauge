@@ -9,6 +9,9 @@
 //  OBD adapter  : ELM327-style BLE UART, name OBD_BLE_NAME (Vgate/vLinker/mock)
 //
 //  Gauges (swipe to cycle): RPM | SPEED | COOLANT | BOOST | TIMING
+//  OBD relay    : this board is ALSO a BLE peripheral ("Round-OBD"). A T-Deck connects
+//                 to it and drives the ELM327 through us for CAN analysis, because the
+//                 dongle only accepts one central. See RELAY.md.
 //  Reused 1:1 from obd_drive.ino : Kalman filter, OBD parser, BLE client.
 //  8-bit full canvas sprite (57.6KB) required to coexist with BLE on the C3.
 // =============================================================================
@@ -20,6 +23,7 @@
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEClient.h>
+#include <BLEServer.h>
 #include <math.h>
 #include <stdarg.h>
 #include <Preferences.h>
@@ -38,7 +42,8 @@
 #define GAUGE_SPEED    1
 #define DUAL_PAGE      5       // 6th swipe page = torque+power dual-ring gauge
 #define SNIFF_PAGE     6       // 7th swipe page = CAN sniff test (ATMA monitor)
-#define SETTINGS_PAGE  7       // 8th swipe page = settings menu
+#define RELAY_PAGE     7       // 8th swipe page = OBD relay (T-Deck link) on/off
+#define SETTINGS_PAGE  8       // 9th swipe page = settings menu
 #define SNIFF_BURST_MS 4000    // ATMA monitor window per start
 
 // Drive-mode readout (always-on): ELM327 can't monitor + poll at once, so we briefly peek
@@ -88,6 +93,19 @@ enum { G_NONE=0x00, G_SLIDE_DOWN=0x01, G_SLIDE_UP=0x02, G_SLIDE_LEFT=0x03,
 #define SERVICE_UUID   "000018F0-0000-1000-8000-00805f9b34fb"
 #define CHAR_RX_UUID   "00002AF0-0000-1000-8000-00805f9b34fb"
 #define CHAR_TX_UUID   "00002AF1-0000-1000-8000-00805f9b34fb"
+
+// ---------- OBD relay link v1 (this board = GATT peripheral, T-Deck = central) ----------
+// CMD  (write)        : bytes for the ELM327, verbatim (CR appended when missing). The first
+//                       command takes the dongle: our own PID polling pauses ("hold").
+//                       A bare CR stops an ATMA monitor. "!REL" gives the dongle back,
+//                       "!HOLD" takes it without sending anything.
+// DATA (notify)       : every byte the ELM327 sends, verbatim (CR-separated, '>' prompt).
+//                       While not held this is a passive tap of the gauge's own traffic.
+// STAT (read+notify)  : "v1 elm=1 hold=0 mon=0 q=0 drop=0 rx=1234" (ASCII, every 2 s + on change)
+#define RELAY_SVC_UUID   "0bd10001-7264-6f62-642d-72656c617900"
+#define RELAY_CMD_UUID   "0bd10002-7264-6f62-642d-72656c617900"
+#define RELAY_DATA_UUID  "0bd10003-7264-6f62-642d-72656c617900"
+#define RELAY_STAT_UUID  "0bd10004-7264-6f62-642d-72656c617900"
 
 // ---------- gauge type (declared early: .ino auto-prototypes reference it) ---
 struct GaugeDef {
@@ -194,6 +212,39 @@ volatile bool dmMonitoring = false;      // brief CAN peek in progress
 static int DM_MAP(int raw){ switch(raw){ case 0:return DM_ECO; case 1:return DM_COMFORT;
   case 2:return DM_SPORT; case 3:return DM_CUSTOM; case 4:return DM_SPORTP; default:return DM_UNKNOWN; } }
 
+// ---------- OBD relay state ----------
+// Off by default and switched on from the RELAY page: whoever connects can put frames on
+// the vehicle bus through the ELM327, so the link only exists while the driver asked for it.
+volatile bool     relayEnabled = false;   // NVS "relay"; advertising only while true
+volatile bool     relayApply   = false;   // loop/serial -> bleTask: (re)apply relayEnabled
+volatile bool     relayConn    = false;   // a T-Deck is connected
+volatile bool     relayHold    = false;   // T-Deck owns the dongle; gauge polling is paused
+volatile bool     relayMon     = false;   // T-Deck started a monitor (ATMA/ATMR/ATMT)
+volatile uint16_t relayMtu     = 23;
+volatile uint32_t relayRx = 0, relayDrop = 0;       // bytes forwarded / dropped (ring full)
+BLEServer*         rlSrv  = nullptr;
+BLECharacteristic* rlCmd  = nullptr;
+BLECharacteristic* rlData = nullptr;
+BLECharacteristic* rlStat = nullptr;
+// uplink ring, dongle -> T-Deck. Producer: NimBLE host task (notifyCallback). Consumer: bleTask.
+#define RL_RING 1536
+static uint8_t    rlRing[RL_RING];
+volatile uint16_t rlHead = 0, rlTail = 0;
+// downlink queue, T-Deck -> dongle. Producer: host task (onWrite). Consumer: bleTask.
+struct RlCmd { uint8_t len; char b[63]; };
+#define RL_QN 6
+static RlCmd      rlQ[RL_QN];
+volatile uint8_t  rlQh = 0, rlQt = 0;
+
+static void rlPush(const uint8_t* d, size_t n){
+  for (size_t i=0;i<n;i++){
+    uint16_t nx = (rlHead+1) % RL_RING;
+    if (nx == rlTail){ relayDrop = relayDrop + (uint32_t)(n-i); return; }   // full: drop the rest
+    rlRing[rlHead] = d[i]; rlHead = nx;
+  }
+  relayRx = relayRx + (uint32_t)n;
+}
+
 // ---------- NVS-backed diagnostic log ----------------------------------------
 // Captures the first ~60s of connection diagnostics to a RAM buffer, then persists to
 // NVS. On the next boot the stored log is dumped to serial -> read it at your desk
@@ -243,6 +294,8 @@ void parseOBDResponse(String r){
 //  BLE client (reused from obd_drive.ino)
 // =============================================================================
 static void notifyCallback(BLERemoteCharacteristic*, uint8_t* d, size_t len, bool){
+  if (relayConn) rlPush(d, len);                   // relay: T-Deck sees every byte, verbatim
+  if (relayHold){ lastRespMs=millis(); return; }   // T-Deck owns the dongle: not ours to parse
   if (sniffing || dmMonitoring){                   // ATMA monitor: raw CAN frames
     for (size_t i=0;i<len;i++){ char c=(char)d[i];
       if (c=='\r' || c=='\n' || c=='>'){
@@ -340,8 +393,128 @@ void initOBD(){
   Serial.println("[ble] OBD init (protocol " OBD_PROTOCOL ") done");
 }
 
+// =============================================================================
+//  OBD relay (GATT server side). Callbacks run on the NimBLE host task and only move
+//  bytes / flip flags; everything that talks to the dongle happens in bleTask.
+// =============================================================================
+class RelayServerCB : public BLEServerCallbacks {
+  void onConnect(BLEServer*, ble_gap_conn_desc*) override { relayMtu=23; rlTail=rlHead; relayConn=true; }
+  void onDisconnect(BLEServer*, ble_gap_conn_desc*) override { relayConn=false; relayMtu=23; }
+  void onMtuChanged(BLEServer*, ble_gap_conn_desc*, uint16_t mtu) override { relayMtu=mtu; }
+};
+class RelayCmdCB : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    String v = c->getValue();
+    uint8_t nx = (rlQh+1) % RL_QN;
+    if (nx == rlQt){ relayDrop = relayDrop + 1; return; }       // queue full: T-Deck is flooding
+    size_t n = v.length(); if (n > sizeof(rlQ[0].b)-1) n = sizeof(rlQ[0].b)-1;
+    memcpy(rlQ[rlQh].b, v.c_str(), n); rlQ[rlQh].b[n]=0; rlQ[rlQh].len=(uint8_t)n;
+    rlQh = nx;
+  }
+};
+void relayInit(){
+  rlSrv = BLEDevice::createServer();
+  rlSrv->setCallbacks(new RelayServerCB());
+  BLEService* svc = rlSrv->createService(RELAY_SVC_UUID);
+  rlCmd  = svc->createCharacteristic(RELAY_CMD_UUID,  BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rlData = svc->createCharacteristic(RELAY_DATA_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  rlStat = svc->createCharacteristic(RELAY_STAT_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  rlCmd->setCallbacks(new RelayCmdCB());
+  rlStat->setValue("v1 elm=0 hold=0 mon=0 q=0 drop=0 rx=0");
+  svc->start();
+  BLEAdvertising* adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(RELAY_SVC_UUID);
+  adv->setScanResponse(true);
+  // Register the GATT table NOW, before we ever connect out to the dongle: starting it
+  // later (first time the relay is switched on) would mean changing the table with a
+  // link already up.
+  rlSrv->start();
+  Serial.printf("[relay] service ready, relay %s\n", relayEnabled?"ON":"OFF");
+}
+static void relayStatus(){
+  if (!rlStat) return;
+  char st[72];
+  snprintf(st, sizeof(st), "v1 elm=%d hold=%d mon=%d q=%u drop=%lu rx=%lu", bleConnected?1:0, relayHold?1:0,
+           relayMon?1:0, (unsigned)((rlQh + RL_QN - rlQt) % RL_QN), (unsigned long)relayDrop, (unsigned long)relayRx);
+  rlStat->setValue(st);
+  if (relayConn) rlStat->notify();
+}
+// Runs every bleTask pass. Returns true while the T-Deck owns the dongle, in which case
+// the caller must not poll PIDs, peek the drive mode or run its own sniffer.
+bool relayService(){
+  static uint32_t lastTx=0, lastNote=0, lastStat=0;
+  static uint8_t  lastKey=0xFF;
+  bool restore=false;
+
+  if (relayApply){                                      // RELAY page / serial toggled it
+    relayApply=false;
+    rlSrv->advertiseOnDisconnect(relayEnabled);
+    if (relayEnabled) BLEDevice::startAdvertising();
+    else { BLEDevice::stopAdvertising(); if (relayConn) rlSrv->disconnect(rlSrv->getConnId()); }
+    Serial.printf("[relay] %s\n", relayEnabled?"ON - advertising as Round-OBD":"OFF");
+  }
+  // T-Deck gone (or relay switched off) while it held the dongle -> take it back
+  if (relayHold && (!relayConn || !relayEnabled)){ relayHold=false; restore=true; }
+  if (!relayConn){ rlQt=rlQh; }                         // stale commands die with the link
+
+  // --- downlink: T-Deck -> dongle
+  while (rlQt != rlQh){
+    RlCmd& c = rlQ[rlQt];
+    bool stopByte = true;                               // bare CR/LF (or empty) = "stop monitor"
+    for (uint8_t i=0;i<c.len;i++) if (c.b[i]!='\r' && c.b[i]!='\n'){ stopByte=false; break; }
+    if (c.len && c.b[0]=='!'){                          // relay control, never reaches the car
+      if      (!strncmp(c.b,"!REL",4)  && relayHold){ relayHold=false; restore=true; }
+      else if (!strncmp(c.b,"!HOLD",5) && !relayHold && bleConnected) goto take;
+      rlQt = (rlQt+1) % RL_QN; continue;
+    }
+    if (!bleConnected || !pTxChar){ rlQt = (rlQt+1) % RL_QN; continue; }   // no dongle: STAT says elm=0
+    // Real-CAN safety, same floor as our own polling: <= 10 requests/s reach the ELM327.
+    // The stop byte is exempt - ending a monitor must never wait.
+    if (!stopByte && millis()-lastTx < MIN_REQ_INTERVAL_MS) break;
+  take:
+    if (!relayHold){                                    // first command takes the dongle
+      if (sniffing || dmMonitoring){ pTxChar->writeValue((uint8_t*)"\r",1); sniffing=false; dmMonitoring=false; sniffCmd=0; }
+      vTaskDelay(150/portTICK_PERIOD_MS);               // let our own pending reply drain first
+      relayHold=true; relayMon=false;
+      Serial.println("[relay] T-Deck took the dongle (gauge polling paused)");
+      if (c.b[0]=='!'){ rlQt = (rlQt+1) % RL_QN; continue; }
+    }
+    if (stopByte){ pTxChar->writeValue((uint8_t*)"\r",1); relayMon=false; }
+    else {
+      char out[66]; uint8_t n=c.len; memcpy(out,c.b,n);
+      while (n && (out[n-1]=='\r' || out[n-1]=='\n')) n--;
+      // monitor commands stream until the next byte we send: remember, for STAT
+      { char u[8]; uint8_t k=0; for (uint8_t i=0;i<n && k<7;i++) if (out[i]!=' ') u[k++]=toupper((unsigned char)out[i]); u[k]=0;
+        relayMon = !strncmp(u,"ATMA",4) || !strncmp(u,"ATMR",4) || !strncmp(u,"ATMT",4) || !strncmp(u,"STM",3); }
+      out[n++]='\r';
+      pTxChar->writeValue((uint8_t*)out, n);
+      lastTx=millis();
+    }
+    rlQt = (rlQt+1) % RL_QN;
+  }
+
+  // --- uplink: dongle -> T-Deck, one MTU-sized notification per >=15 ms
+  if (relayConn && rlTail != rlHead && millis()-lastNote >= 15){
+    uint8_t buf[180]; uint16_t lim = relayMtu>23 ? relayMtu-3 : 20; if (lim > sizeof(buf)) lim = sizeof(buf);
+    uint16_t n=0; while (n<lim && rlTail != rlHead){ buf[n++]=rlRing[rlTail]; rlTail=(rlTail+1)%RL_RING; }
+    rlData->setValue(buf, n); rlData->notify();
+    lastNote=millis();
+  }
+
+  if (restore){                                         // hand the dongle back to the gauge
+    Serial.println("[relay] dongle released - re-initialising ELM327 for the gauge");
+    if (bleConnected && pTxChar){ pTxChar->writeValue((uint8_t*)"\r",1); vTaskDelay(80/portTICK_PERIOD_MS); initOBD(); }
+    relayMon=false; gotResponse=false; lastRespMs=millis();
+  }
+  uint8_t key = (bleConnected?1:0) | (relayHold?2:0) | (relayMon?4:0) | (relayConn?8:0);
+  if (key != lastKey || millis()-lastStat > 2000){ lastKey=key; lastStat=millis(); relayStatus(); }
+  return relayHold;
+}
+
 void bleTask(void*){
   BLEDevice::init("Round-OBD");
+  relayInit();                       // GATT server first, then the outbound link to the dongle
+  relayApply = true;                 // start (or keep off) advertising per the saved setting
   delay(1000);
   Serial.println("[ble] scanning for " OBD_BLE_NAME " ...");
   bleConnected=connectToOBD();
@@ -361,11 +534,21 @@ void bleTask(void*){
     // no response for >5s. Gating on respCount avoids killing a real ELM327 during its
     // initial protocol search, which can take several seconds before the first reply.
     bool linkDown = !pClient || !pClient->isConnected();
-    bool stalled  = !sniffing && !dmMonitoring && (respCount>0) && (millis()-lastRespMs > 5000);
+    bool stalled  = !relayHold && !sniffing && !dmMonitoring && (respCount>0) && (millis()-lastRespMs > 5000);
     if (bleConnected && (linkDown || stalled)){
       Serial.printf("[ble] connection lost (%s)\n", linkDown?"link":"stalled");
       if (pClient) pClient->disconnect();
       bleConnected=false; awaiting=false; sniffing=false;
+    }
+    // --- OBD relay: while the T-Deck holds the dongle, nothing below may talk to it ---
+    if (relayService()){
+      awaiting=false;
+      if (!bleConnected && millis()-lastRetry>2000){      // dongle dropped mid-session: keep trying
+        bleConnected=connectToOBD();
+        if (bleConnected) initOBD();
+        lastRetry=millis();
+      }
+      vTaskDelay(5/portTICK_PERIOD_MS); continue;
     }
     // --- CAN sniff (ATMA monitor) — only while the sniff page is on screen ---
     if (bleConnected && currentGauge==SNIFF_PAGE){
@@ -579,6 +762,16 @@ void drawDriveModeBadge(int y){
   canvas.drawString(String("< ")+dmName(driveMode)+" >", CX, y);
 }
 
+// top-center link status, shared by every page: DEMO / NO BLE / BLE, or RELAY while the
+// T-Deck owns the dongle (the gauges are frozen then - say so instead of looking healthy).
+void drawLinkStatus(int y){
+  canvas.setFont(&fonts::Font2); canvas.setTextDatum(top_center);
+  if (demoMode){ canvas.setTextColor(hex565(BR_BLUE_300)); canvas.drawString("DEMO", CX, y); }
+  else if (relayHold){ canvas.setTextColor(hex565(BR_YELLOW_500)); canvas.drawString("RELAY", CX, y); }
+  else { canvas.setTextColor(bleConnected?hex565(BR_GREEN_500):hex565(BR_RED_500));
+         canvas.drawString(bleConnected?(relayConn?"BLE+T":"BLE"):"NO BLE", CX, y); }
+}
+
 // value -> position [0,1] along the sweep. center-zero gauges map 0 to 0.5 (12 o'clock),
 // compressing negative range into the left half and positive into the right half.
 static float valuePos(int gi, float value){
@@ -648,10 +841,7 @@ void drawGauge(int gi, float value, int fps){
   }
 
   // status / fps
-  canvas.setTextDatum(top_center);
-  if (demoMode){ canvas.setTextColor(hex565(BR_BLUE_300)); canvas.drawString("DEMO", CX, 16); }
-  else { canvas.setTextColor(bleConnected?hex565(BR_GREEN_500):hex565(BR_RED_500));
-         canvas.drawString(bleConnected?"BLE":"NO BLE", CX, 16); }
+  drawLinkStatus(16);
   if (peakHold){ canvas.setTextDatum(top_left); canvas.setTextColor(hex565(0xFFFFFF)); canvas.drawString("PK", 84, 16); }
 
   // fuel-grade badge (on EVERY gauge), inferred from ignition timing advance.
@@ -782,10 +972,7 @@ void drawDualGauge(int fps){
     else              canvas.drawCircle(x0+i*sp, dotsY, 2, hex565(BR_SLATE_400));
   }
   // status / fps
-  canvas.setTextDatum(top_center); canvas.setFont(&fonts::Font2);
-  if (demoMode){ canvas.setTextColor(hex565(BR_BLUE_300)); canvas.drawString("DEMO", CX, 16); }
-  else { canvas.setTextColor(bleConnected?hex565(BR_GREEN_500):hex565(BR_RED_500));
-         canvas.drawString(bleConnected?"BLE":"NO BLE", CX, 16); }
+  drawLinkStatus(16);
 #if SHOW_FPS
   if (fps>=0){ canvas.setTextDatum(bottom_center); canvas.setTextColor(hex565(BR_GRAY_700)); canvas.drawString(String(fps)+"fps", CX, 232); }
 #endif
@@ -820,8 +1007,8 @@ void drawSniff(){
   canvas.drawString(String("0x")+sniffId, CX, CY-40);
 
   canvas.setFont(&fonts::Font2);
-  canvas.setTextColor(sniffing?hex565(BR_GREEN_500):hex565(BR_SLATE_400));
-  canvas.drawString(sniffing?"MONITORING":"tap to start", CX, CY-12);
+  canvas.setTextColor(relayHold?hex565(BR_YELLOW_500):sniffing?hex565(BR_GREEN_500):hex565(BR_SLATE_400));
+  canvas.drawString(relayHold?"T-Deck has the bus":sniffing?"MONITORING":"tap to start", CX, CY-12);
 
   // frame count + last frame (compact hex), useful even without serial
   canvas.setTextColor(hex565(BR_SLATE_300));
@@ -834,8 +1021,42 @@ void drawSniff(){
     if (i==SNIFF_PAGE) canvas.fillCircle(x0+i*sp, dotsY, 3, hex565(BR_BLUE_300));
     else               canvas.drawCircle(x0+i*sp, dotsY, 2, hex565(BR_SLATE_400));
   }
-  canvas.setTextDatum(top_center); canvas.setTextColor(bleConnected?hex565(BR_GREEN_500):hex565(BR_RED_500));
-  canvas.drawString(bleConnected?"BLE":"NO BLE", CX, 4);
+  drawLinkStatus(4);
+  canvas.pushSprite(0,0);
+}
+
+// OBD relay page: tap = relay on/off (persisted). Shows who is on the other side and
+// whether the T-Deck currently owns the dongle.
+void drawRelay(){
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setTextDatum(top_center);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(hex565(BR_SLATE_250));
+  canvas.drawString("OBD RELAY", CX, 22);
+
+  canvas.setTextDatum(middle_center); canvas.setFont(&fonts::Font4);
+  canvas.setTextColor(relayEnabled?hex565(BR_GREEN_500):hex565(BR_SLATE_400));
+  canvas.drawString(relayEnabled?"ON":"OFF", CX, CY-40);
+
+  canvas.setFont(&fonts::Font2);
+  const char* peer = !relayEnabled ? "tap to enable" : relayConn ? "T-Deck connected" : "waiting for T-Deck";
+  canvas.setTextColor(relayConn?hex565(BR_BLUE_300):hex565(BR_SLATE_300));
+  canvas.drawString(peer, CX, CY-12);
+  if (relayConn){
+    canvas.setTextColor(relayHold?hex565(BR_YELLOW_500):hex565(BR_SLATE_300));
+    canvas.drawString(relayHold?(relayMon?"HOLD: monitoring":"HOLD: gauge paused"):"tap: gauge polling", CX, CY+12);
+    char b[40]; snprintf(b, sizeof(b), "rx %lu B  drop %lu", (unsigned long)relayRx, (unsigned long)relayDrop);
+    canvas.setTextColor(hex565(BR_GRAY_700)); canvas.drawString(b, CX, CY+34);
+  } else {
+    canvas.setTextColor(hex565(BR_GRAY_700));
+    canvas.drawString(bleConnected?"ELM327 linked":"ELM327 not linked", CX, CY+12);
+  }
+
+  int dotsY=CY+62, sp=14, x0=CX-(SETTINGS_PAGE)*sp/2;
+  for (int i=0;i<=SETTINGS_PAGE;i++){
+    if (i==RELAY_PAGE) canvas.fillCircle(x0+i*sp, dotsY, 3, hex565(BR_BLUE_300));
+    else               canvas.drawCircle(x0+i*sp, dotsY, 2, hex565(BR_SLATE_400));
+  }
+  drawLinkStatus(4);
   canvas.pushSprite(0,0);
 }
 
@@ -912,6 +1133,7 @@ void setup(){
 
   // NVS: load logging flag, dump the previous session's saved log, arm a fresh capture
   prefs.begin("obdgauge", false);
+  relayEnabled = prefs.getBool("relay", false);
   { String prev = prefs.getString("log", "");
     storedLogLen = prev.length();
     if (storedLogLen){ Serial.println("\n===== STORED BOOT LOG (saved session) ====="); Serial.println(prev); Serial.println("===== END STORED LOG =====\n"); }
@@ -957,7 +1179,7 @@ void loop(){
   // --- touch events (one-shot). swipe = switch gauge; double-tap on SPEED = 0-100 mode;
   //     single-tap = peak-hold; long-press = reset peaks. Double-tap is synthesized from
   //     two taps so it doesn't depend on the chip's (unreliable) double-click register.
-  const int NPAGES = SETTINGS_PAGE + 1;   // 5 gauges + settings
+  const int NPAGES = SETTINGS_PAGE + 1;   // 5 gauges + dual + sniff + relay + settings
   uint8_t ev = touchEvent();
   if (ev==G_SLIDE_LEFT)  { currentGauge=(currentGauge+1)%NPAGES; zbActive=false; pendingSingle=false; }
   else if (ev==G_SLIDE_RIGHT){ currentGauge=(currentGauge-1+NPAGES)%NPAGES; zbActive=false; pendingSingle=false; }
@@ -978,7 +1200,10 @@ void loop(){
   if (pendingSingle && nowT - pendingTapMs >= DTAP_MS){
     pendingSingle=false;
     if (currentGauge==SETTINGS_PAGE) saveBootLog();                 // settings: save boot log
-    else if (currentGauge==SNIFF_PAGE) sniffCmd = sniffing?2:1;     // sniff: toggle monitor
+    else if (currentGauge==RELAY_PAGE){                             // relay: on/off (persisted)
+      relayEnabled = !relayEnabled; prefs.putBool("relay", relayEnabled); relayApply = true;
+      Serial.printf("[touch] relay=%d\n", (int)relayEnabled); }
+    else if (currentGauge==SNIFF_PAGE){ if (!relayHold) sniffCmd = sniffing?2:1; }  // sniff: toggle monitor
     else if (zbActive) zbState=(disp_val[1]<ZB_ARM?ZB_ARMED:ZB_WAIT); // re-arm
     else { peakHold=!peakHold; Serial.printf("[touch] peakHold=%d\n", peakHold); }
   }
@@ -988,7 +1213,10 @@ void loop(){
   if (now-last >= period){
     float dt=(now-last)/1000.0f; last=now;
 
-    if (bleConnected){
+    if (bleConnected && relayHold){
+      // T-Deck owns the dongle: no fresh PIDs are coming. Hold the last values instead of
+      // letting predict() coast on a stale rate, and keep the stall timer quiet.
+    } else if (bleConnected){
       if (xSemaphoreTake(xMutex, pdMS_TO_TICKS(2))){
         if (nd_rpm)    { kf_rpm.update((float)raw_rpm);        nd_rpm=false; }
         if (nd_speed)  { kf_speed.update((float)raw_speed);    nd_speed=false; }
@@ -1070,7 +1298,7 @@ void loop(){
     { static bool zbForced=false; if (bleConnected && !zbForced){ currentGauge=GAUGE_SPEED; zbActive=true; zbState=ZB_WAIT; zbForced=true; } }
 #endif
     // 0-100 launch timer state machine (uses Kalman speed disp_val[1] for low latency)
-    if (zbActive && (currentGauge!=GAUGE_SPEED || !bleConnected)) zbActive=false;
+    if (zbActive && (currentGauge!=GAUGE_SPEED || !bleConnected || relayHold)) zbActive=false;
     if (zbActive){
       float sp = disp_val[1];
       switch (zbState){
@@ -1107,16 +1335,19 @@ void loop(){
                         Serial.printf("[can] filter id = %s (swipe to SNIFF page, m=start)\n", sniffId); }
       else if (c=='m'){ currentGauge=SNIFF_PAGE; sniffCmd=1; Serial.println("[can] start requested (-> SNIFF page)"); }
       else if (c=='p'){ sniffCmd=2; Serial.println("[can] stop requested"); }
-      else if (c=='h'){ Serial.println("[log] r/d/s/x=log  | [can] f<hex>=filter m=start p=stop (on SNIFF page)"); }
+      else if (c=='y'){ relayEnabled = !relayEnabled; prefs.putBool("relay", relayEnabled); relayApply = true; }
+      else if (c=='h'){ Serial.println("[log] r/d/s/x=log  | [can] f<hex>=filter m=start p=stop (on SNIFF page) | y=relay on/off"); }
     }
 
     frames++;
     if (now-lastFps>=1000){ fps=frames; frames=0; lastFps=now;
-      Serial.printf("[run] gi=%d ble=%s%s rpm=%.0f SPD=%.1f load=%.0f dmRaw=%d mode=%s fps=%d\n",
+      Serial.printf("[run] gi=%d ble=%s%s%s rpm=%.0f SPD=%.1f load=%.0f dmRaw=%d mode=%s fps=%d\n",
                     currentGauge, bleConnected?"1":"0", demoMode?" DEMO":"",
+                    relayHold?" RELAY-HOLD":relayConn?" relay-tap":"",
                     view_val[0], view_val[1], viewLoad, dmRaw, dmName(driveMode), fps); }
 
     if (currentGauge==SETTINGS_PAGE)  drawSettings();
+    else if (currentGauge==RELAY_PAGE) drawRelay();
     else if (currentGauge==SNIFF_PAGE) drawSniff();
     else if (currentGauge==DUAL_PAGE) drawDualGauge(fps);
     else if (zbActive)                drawZB();
