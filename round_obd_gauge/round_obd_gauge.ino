@@ -36,7 +36,26 @@
 
 // 0-100 km/h (제로백) launch-timer mode: double-tap on the SPEED gauge to enter.
 #define GAUGE_SPEED    1
-#define SETTINGS_PAGE  5       // 6th swipe page (after the 5 gauges) = settings menu
+#define DUAL_PAGE      5       // 6th swipe page = torque+power dual-ring gauge
+#define SNIFF_PAGE     6       // 7th swipe page = CAN sniff test (ATMA monitor)
+#define SETTINGS_PAGE  7       // 8th swipe page = settings menu
+#define SNIFF_BURST_MS 4000    // ATMA monitor window per start
+
+// Drive-mode readout (always-on): ELM327 can't monitor + poll at once, so we briefly peek
+// the CAN bus for the drive-mode broadcast every few seconds, then resume PID polling.
+// DM_CAN_ID/DM_BYTE + the dmRaw->mode table are PROVISIONAL — confirm via the sniff page on
+// the real car (switch modes, note which byte/value changes) then fix DM_MAP below.
+#define DM_ENABLE      1
+#define DM_CAN_ID      "50C"   // CLU13 (opendbc: CF_Clu_DrivingModeSwi) — verify on car
+#define DM_BYTE        2       // data byte holding the mode value
+#define DM_POLL_MS     4000    // peek interval
+#define DM_WINDOW_MS   350     // ATMA window per peek
+
+// Torque/power estimation: calculated engine load (PID 0104) is ~fraction of max torque
+// at the current RPM, so torque = ENGINE_MAX_TQ * load%. Power derives from torque+RPM.
+// 마력 = PS (metric hp): PS = Nm * RPM / 7023. Tune ENGINE_MAX_TQ per car.
+#define ENGINE_MAX_TQ  350.0f  // Nm at 100% load -> outer-ring full scale (250PS turbo guess)
+#define PS_MAX         300.0f  // inner-ring (power) full scale, PS (car is ~250PS)
 #define ZB_TARGET      100.0f   // finish speed (km/h)
 #define ZB_ARM         2.0f     // speed below this = "at zero" (armable)
 #define ZB_LAUNCH      2.0f     // crossing this from armed starts the clock
@@ -54,7 +73,7 @@
 // Combined with request-response pacing (send next only after prior response/timeout),
 // this prevents flooding the ELM327 / injecting excess traffic on the vehicle bus.
 #define MIN_REQ_INTERVAL_MS  100
-#define REQ_TIMEOUT_MS       250
+#define REQ_TIMEOUT_MS       400   // real ELM327 replies can lag; don't advance too eagerly
 
 // ---------- touch (CST816D) pins / regs --------------------------------------
 #define TP_SDA   4
@@ -132,7 +151,7 @@ struct KalmanFilter1D {
     P[0][0]=p00;P[0][1]=p01;P[1][0]=p10;P[1][1]=p11;
   }
 };
-KalmanFilter1D kf_rpm, kf_speed, kf_coolant, kf_boost, kf_timing;
+KalmanFilter1D kf_rpm, kf_speed, kf_coolant, kf_boost, kf_timing, kf_load;
 
 // =============================================================================
 //  Shared state (BLE task <-> render loop)
@@ -142,6 +161,10 @@ volatile bool bleConnected = false;
 volatile int  deviceCount  = 0;
 volatile int  currentGauge = 0;   // active gauge; written by touch (loop), read by bleTask
 volatile int   raw_rpm=0, raw_speed=0, raw_map=101;
+volatile float raw_load=0;                    // calculated engine load % (PID 0104)
+volatile bool  nd_load=false;
+float viewLoad=0, viewTq=0, viewPs=0;         // eased load -> torque(Nm) / power(PS)
+float peakTq=0, peakPs=0;                     // dyno-style peak markers (long-press resets)
 volatile float raw_coolant=0, raw_boost=0, raw_timing=0;
 volatile bool  nd_rpm=false, nd_speed=false, nd_coolant=false, nd_boost=false, nd_timing=false;
 
@@ -154,18 +177,36 @@ volatile bool gotResponse=false;   // set when a full ELM327 response ('>') arri
 volatile uint32_t lastRespMs=0;    // millis of last OBD response (disconnect watchdog)
 volatile uint32_t respCount=0;     // total OBD responses (debug)
 
+// ---------- CAN sniff (ATMA monitor) state ----------
+volatile bool     sniffing = false;      // ATMA stream active -> notifyCallback dumps raw
+volatile int      sniffCmd = 0;          // 0=idle, 1=start, 2=stop (set by touch/serial)
+char              sniffId[10] = "50C";   // CAN id filter for ATCRA (hex)
+volatile uint32_t sniffFrames = 0;
+char              sniffLast[48] = "-";   // last captured frame (for on-screen display)
+String            sniffAcc = "";         // line accumulator
+
+// ---------- drive mode ----------
+enum { DM_UNKNOWN=0, DM_ECO, DM_COMFORT, DM_SPORT, DM_CUSTOM, DM_SPORTP };
+volatile int  driveMode = DM_UNKNOWN;
+volatile int  dmRaw = -1;                // last raw byte value (helps finalize the map)
+volatile bool dmMonitoring = false;      // brief CAN peek in progress
+// PROVISIONAL: raw byte value -> mode. Fix once the real car's values are known.
+static int DM_MAP(int raw){ switch(raw){ case 0:return DM_ECO; case 1:return DM_COMFORT;
+  case 2:return DM_SPORT; case 3:return DM_CUSTOM; case 4:return DM_SPORTP; default:return DM_UNKNOWN; } }
+
 // ---------- NVS-backed diagnostic log ----------------------------------------
 // Captures the first ~60s of connection diagnostics to a RAM buffer, then persists to
 // NVS. On the next boot the stored log is dumped to serial -> read it at your desk
-// without a laptop in the car. Capture is gated by the user-toggled `logEnabled` flag.
+// without a laptop in the car. Boot diagnostics are ALWAYS captured to RAM; when a
+// connection failure happens, tap SAVE LOG on the settings page to persist it to NVS,
+// then at the PC use serial commands: r=dump RAM log, d=dump stored, s=save, x=erase.
 Preferences   prefs;
-static char   logBuf[3000];
+static char   logBuf[3800];         // <4000: NVS string value limit
 static size_t logLen = 0;
-bool          logEnabled = false;   // persisted in NVS (settings menu toggles it)
-bool          logCapturing = false;
-bool          logFlushed = false;
-uint32_t      logStartMs = 0;
-#define LOG_WINDOW_MS 60000
+bool          logCapturing = true;  // ALWAYS capture from boot; stops once connection is
+                                    // healthy (success case is uninteresting) or buffer full
+bool          logSavedFlag = false; // settings-page "SAVED" feedback
+size_t        storedLogLen = 0;     // cached size of the NVS-stored log
 
 static void logAppend(const char* s){
   if (!logCapturing) return;
@@ -193,6 +234,7 @@ void parseOBDResponse(String r){
     else if ((i=r.indexOf("4105"))>=0 && r.length()>=i+6){ raw_coolant=hexToDec(r.substring(i+4,i+6))-40; nd_coolant=true; }
     else if ((i=r.indexOf("410B"))>=0 && r.length()>=i+6){ raw_map=hexToDec(r.substring(i+4,i+6)); raw_boost=(raw_map-101)/100.0f; nd_boost=true; }
     else if ((i=r.indexOf("410E"))>=0 && r.length()>=i+6){ raw_timing=hexToDec(r.substring(i+4,i+6))/2.0f-64.0f; nd_timing=true; }
+    else if ((i=r.indexOf("4104"))>=0 && r.length()>=i+6){ raw_load=hexToDec(r.substring(i+4,i+6))*100.0f/255.0f; nd_load=true; }
     xSemaphoreGive(xMutex);
   }
 }
@@ -201,6 +243,29 @@ void parseOBDResponse(String r){
 //  BLE client (reused from obd_drive.ino)
 // =============================================================================
 static void notifyCallback(BLERemoteCharacteristic*, uint8_t* d, size_t len, bool){
+  if (sniffing || dmMonitoring){                   // ATMA monitor: raw CAN frames
+    for (size_t i=0;i<len;i++){ char c=(char)d[i];
+      if (c=='\r' || c=='\n' || c=='>'){
+        sniffAcc.trim();
+        if (sniffAcc.length()>=3 && sniffAcc!="OK"){
+          if (sniffing){
+            sniffFrames++;
+            strncpy(sniffLast, sniffAcc.c_str(), sizeof(sniffLast)-1); sniffLast[sizeof(sniffLast)-1]=0;
+            dlog("[can] %s\n", sniffAcc.c_str());
+          }
+          if (dmMonitoring && sniffAcc.startsWith(DM_CAN_ID)){        // decode drive-mode byte
+            int off = 3 + DM_BYTE*2;
+            if ((int)sniffAcc.length() >= off+2){
+              int v = strtol(sniffAcc.substring(off, off+2).c_str(), NULL, 16);
+              dmRaw = v; driveMode = DM_MAP(v);
+            }
+          }
+        }
+        sniffAcc="";
+      } else if (c!=' ') sniffAcc += c;             // keep hex compact (ATMA has spaces)
+    }
+    return;
+  }
   { String s; for (size_t i=0;i<len;i++){ char c=(char)d[i]; s += (c>=32&&c<127)?c:'.'; } dlog("[rx %u] %s\n", (unsigned)len, s.c_str()); }
   for (size_t i=0;i<len;i++){ char c=(char)d[i];
     if (c=='>'){ parseOBDResponse(obdResponse); obdResponse=""; gotResponse=true; lastRespMs=millis(); respCount++; }
@@ -213,8 +278,10 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       dlog("[scan] MATCH %s name='%s'\n", device.getAddress().toString().c_str(), device.getName().c_str());
       targetDevice=new BLEAdvertisedDevice(device); device.getScan()->stop();
     }
+    else if (device.getName().length())   // named devices are failure evidence (wrong adv name?)
+      dlog("[scan] %s name='%s'\n", device.getAddress().toString().c_str(), device.getName().c_str());
 #if OBD_DEBUG
-    else Serial.printf("[scan] %s name='%s'\n", device.getAddress().toString().c_str(), device.getName().c_str());
+    else Serial.printf("[scan] %s (unnamed)\n", device.getAddress().toString().c_str());
 #endif
   }
 };
@@ -258,7 +325,20 @@ bool connectToOBD(){
   respCount=0; lastRespMs=millis();                                   // fresh per connection
   return true;
 }
-void initOBD(){ sendOBD("ATZ");delay(1000); sendOBD("ATE0");delay(200); sendOBD("ATL0");delay(200); sendOBD("ATS0");delay(200); sendOBD("ATSP0");delay(200); }
+// ISO 15765-4 CAN 11bit/500k = protocol 6 (Hyundai/Kia/Genesis). Forcing it avoids the
+// ATSP0 auto-search, whose "SEARCHING..." phase our polling kept interrupting -> "STOPPED"
+// loop -> no data ever. Change OBD_PROTOCOL for other cars ("7"=CAN 29bit, "0"=auto).
+#define OBD_PROTOCOL "6"
+void initOBD(){
+  sendOBD("ATZ");   delay(1100);   // reset
+  sendOBD("ATE0");  delay(200);    // echo off
+  sendOBD("ATL0");  delay(200);    // linefeeds off
+  sendOBD("ATS0");  delay(200);    // spaces off
+  sendOBD("ATH0");  delay(200);    // headers off
+  sendOBD("ATSP" OBD_PROTOCOL); delay(400);   // fixed protocol -> no SEARCHING
+  sendOBD("0100");  delay(1500);   // warm-up query: establish the link before fast polling
+  Serial.println("[ble] OBD init (protocol " OBD_PROTOCOL ") done");
+}
 
 void bleTask(void*){
   BLEDevice::init("Round-OBD");
@@ -266,25 +346,60 @@ void bleTask(void*){
   Serial.println("[ble] scanning for " OBD_BLE_NAME " ...");
   bleConnected=connectToOBD();
   Serial.printf("[ble] devices seen: %d, connected: %s\n", deviceCount, bleConnected?"YES":"NO");
-  if (bleConnected){ initOBD(); Serial.println("[ble] OBD init done"); }
+  if (bleConnected){ initOBD(); }
 
   // Active-gauge-priority schedule: 2 of every 3 requests poll the PID for the gauge
   // currently ON SCREEN (so it refreshes ~2x faster); the 3rd cycles all PIDs to keep
   // the others warm. Total request rate is unchanged -> CAN-safe (still <=10 req/s).
   const char* gaugePid[] = {"010C","010D","0105","010B","010E"};   // index == gauge index
   const int NG = sizeof(gaugePid)/sizeof(gaugePid[0]);
+  const char* bgPid[]    = {"010C","010D","0105","010B","010E","0104"};  // sweep incl. load
+  const int NBG = sizeof(bgPid)/sizeof(bgPid[0]);
   int bgIdx=0, slot=0; unsigned long lastReq=0,lastRetry=0; bool awaiting=false;
   while (true){
     // disconnect watchdog: link reported closed, OR (only AFTER data has started flowing)
     // no response for >5s. Gating on respCount avoids killing a real ELM327 during its
     // initial protocol search, which can take several seconds before the first reply.
     bool linkDown = !pClient || !pClient->isConnected();
-    bool stalled  = (respCount>0) && (millis()-lastRespMs > 5000);
+    bool stalled  = !sniffing && !dmMonitoring && (respCount>0) && (millis()-lastRespMs > 5000);
     if (bleConnected && (linkDown || stalled)){
       Serial.printf("[ble] connection lost (%s)\n", linkDown?"link":"stalled");
       if (pClient) pClient->disconnect();
-      bleConnected=false; awaiting=false;
+      bleConnected=false; awaiting=false; sniffing=false;
     }
+    // --- CAN sniff (ATMA monitor) — only while the sniff page is on screen ---
+    if (bleConnected && currentGauge==SNIFF_PAGE){
+      if (sniffCmd==1 && !sniffing){                       // START
+        sendOBD((String("ATCRA ")+sniffId).c_str()); vTaskDelay(90/portTICK_PERIOD_MS);
+        sniffing=true; sniffAcc=""; sendOBD("ATMA");
+        Serial.printf("[can] ATMA start (filter %s)\n", sniffId); sniffCmd=0;
+      } else if (sniffCmd==2 && sniffing){                 // STOP
+        if (pTxChar) pTxChar->writeValue((uint8_t*)"\r",1); // any byte stops ATMA
+        sniffing=false; vTaskDelay(60/portTICK_PERIOD_MS); sendOBD("ATAR");
+        Serial.println("[can] ATMA stop"); sniffCmd=0;
+      }
+      vTaskDelay(15/portTICK_PERIOD_MS); continue;          // no PID polling on sniff page
+    } else if (sniffing){                                   // left the page -> stop monitor
+      if (pTxChar) pTxChar->writeValue((uint8_t*)"\r",1); sniffing=false; sniffCmd=0;
+      vTaskDelay(60/portTICK_PERIOD_MS); sendOBD("ATAR");
+    }
+    // --- periodic drive-mode CAN peek (brief ATMA on DM_CAN_ID), interleaved with polling ---
+#if DM_ENABLE
+    { static uint32_t dmLast=0, dmT0=0; static int dmPhase=0;
+      if (bleConnected && currentGauge!=SNIFF_PAGE && !sniffing){
+        uint32_t nn=millis();
+        if (dmPhase==0 && !awaiting && nn-dmLast>DM_POLL_MS){
+          sendOBD("ATCRA " DM_CAN_ID); vTaskDelay(60/portTICK_PERIOD_MS);
+          dmMonitoring=true; sniffAcc=""; sendOBD("ATMA"); dmPhase=1; dmT0=nn;
+        } else if (dmPhase==1 && nn-dmT0>DM_WINDOW_MS){
+          if (pTxChar) pTxChar->writeValue((uint8_t*)"\r",1);
+          dmMonitoring=false; vTaskDelay(50/portTICK_PERIOD_MS); sendOBD("ATAR");
+          dmPhase=0; dmLast=millis();
+        }
+        if (dmPhase==1){ vTaskDelay(10/portTICK_PERIOD_MS); continue; }  // no PID poll during peek
+      } else dmPhase=0;
+    }
+#endif
     if (bleConnected){
       unsigned long now=millis();
       // advance once the prior request is answered (or timed out)
@@ -292,9 +407,9 @@ void bleTask(void*){
       // send next only after response AND >=MIN_REQ_INTERVAL_MS since last send (<=10 req/s)
       if (!awaiting && now-lastReq>=MIN_REQ_INTERVAL_MS){
         const char* pid;
-        int ag = (currentGauge<NG)?currentGauge:0;                  // settings page -> default RPM
-        if (slot%3==2){ pid=gaugePid[bgIdx]; bgIdx=(bgIdx+1)%NG; }   // background sweep
-        else          { pid=gaugePid[ag]; }                         // active gauge (priority)
+        if (slot%3==2){ pid=bgPid[bgIdx]; bgIdx=(bgIdx+1)%NBG; }     // background sweep
+        else if (currentGauge==DUAL_PAGE){ pid=(slot&1)?"0104":"010C"; } // dual: rpm+load
+        else { int ag=(currentGauge<NG)?currentGauge:0; pid=gaugePid[ag]; } // active gauge
         gotResponse=false; sendOBD(pid); lastReq=now; awaiting=true;
       }
     }
@@ -349,7 +464,7 @@ uint8_t touchEvent(){
 //  Gauge definitions
 // =============================================================================
 static const GaugeDef GAUGES[] = {
-  {"RPM",     "x1000", 0,    8000, true,  6500, 0, 1000, false},
+  {"RPM",     "x1000", 0,    7000, true,  6500, 0, 1000, false},   // 6500 redline car
   {"SPEED",   "km/h",  0,    220,  false, 0,    0, 1,    false},
   {"COOLANT", "\xB0""C", 40, 120,  true,  105,  0, 1,    false},
   {"BOOST",   "bar",   -1.0, 2.0,  true,  1.5,  1, 1,    true },
@@ -393,12 +508,20 @@ static inline void polarM(float aDeg,int r,int&x,int&y){ float rr=radians(aDeg);
 // was the main render cost). 3deg slices keep the gradient smooth.
 #define GSLICES 120                                  // 270deg / 2.25deg (smoother edges + gradient)
 static int16_t sIX[GSLICES+1], sIY[GSLICES+1], sOX[GSLICES+1], sOY[GSLICES+1];
+// dual-page concentric rings: outer (torque) 116..98, gap, inner (power) 94..76
+static const int D_OUT1=116, D_IN1=98, D_OUT2=94, D_IN2=76;
+static int16_t dOI[GSLICES+1], dOJ[GSLICES+1], dOK[GSLICES+1], dOL[GSLICES+1];  // outer ring in/out pts
+static int16_t dII[GSLICES+1], dIJ[GSLICES+1], dIK[GSLICES+1], dIL[GSLICES+1];  // inner ring in/out pts
 static void initGaugeGeom(){
   for (int i=0;i<=GSLICES;i++){
     float rr = radians(A_START - (A_SWEEP*i)/GSLICES);
     float c = cosf(rr), s = sinf(rr);
     sIX[i]=CX+(int)lroundf(R_IN *c); sIY[i]=CY-(int)lroundf(R_IN *s);
     sOX[i]=CX+(int)lroundf(R_OUT*c); sOY[i]=CY-(int)lroundf(R_OUT*s);
+    dOI[i]=CX+(int)lroundf(D_IN1 *c); dOJ[i]=CY-(int)lroundf(D_IN1 *s);
+    dOK[i]=CX+(int)lroundf(D_OUT1*c); dOL[i]=CY-(int)lroundf(D_OUT1*s);
+    dII[i]=CX+(int)lroundf(D_IN2 *c); dIJ[i]=CY-(int)lroundf(D_IN2 *s);
+    dIK[i]=CX+(int)lroundf(D_OUT2*c); dIL[i]=CY-(int)lroundf(D_OUT2*s);
   }
 }
 
@@ -441,6 +564,20 @@ static uint16_t grad3(uint32_t c0, uint32_t c1, uint32_t c2, float frac){
   return canvas.color565(r,g,bl);
 }
 static uint16_t palColor(int gi, float frac){ const Pal& p = PALS[gi]; return grad3(p.c0,p.c1,p.c2,frac); }
+
+// drive-mode name + color
+static const char* dmName(int m){ switch(m){ case DM_ECO:return"ECO"; case DM_COMFORT:return"COMFORT";
+  case DM_SPORT:return"SPORT"; case DM_CUSTOM:return"CUSTOM"; case DM_SPORTP:return"SPORT+"; default:return"MODE ?"; } }
+static uint16_t dmColor(int m){ switch(m){
+  case DM_ECO:return hex565(BR_GREEN_500); case DM_COMFORT:return hex565(BR_BLUE_300);
+  case DM_SPORT:return hex565(BR_RED_500); case DM_CUSTOM:return hex565(BR_VIOLET_500);
+  case DM_SPORTP:return hex565(BR_RED_600); default:return hex565(BR_SLATE_400); } }
+// bottom-center drive-mode pill (shown on all gauge pages)
+void drawDriveModeBadge(int y){
+  if (!bleConnected && !demoMode) return;
+  canvas.setFont(&fonts::Font2); canvas.setTextDatum(bottom_center); canvas.setTextColor(dmColor(driveMode));
+  canvas.drawString(String("< ")+dmName(driveMode)+" >", CX, y);
+}
 
 // value -> position [0,1] along the sweep. center-zero gauges map 0 to 0.5 (12 o'clock),
 // compressing negative range into the left half and positive into the right half.
@@ -524,6 +661,7 @@ void drawGauge(int gi, float value, int fps){
     canvas.setFont(&fonts::Font2); canvas.setTextDatum(top_center); canvas.setTextColor(fc);
     canvas.drawString(fg, CX, 34);
   }
+  drawDriveModeBadge(210);              // drive-mode pill, bottom-center
 #if SHOW_FPS
   if (fps>=0){ canvas.setTextDatum(bottom_center); canvas.setTextColor(hex565(BR_GRAY_700)); canvas.drawString(String(fps)+"fps", CX, 232); }
 #endif
@@ -587,35 +725,139 @@ void drawZB(){
   canvas.pushSprite(0,0);
 }
 
-// toggle logging + persist to NVS; (re)arm or stop the capture buffer
-void setLogging(bool on){
-  logEnabled = on;
-  prefs.putBool("logEn", on);
-  if (on){ logLen=0; logFlushed=false; logCapturing=true; logStartMs=millis(); }
-  else   { logCapturing=false; }
-  Serial.printf("[log] logging %s (saved)\n", on?"ENABLED":"disabled");
+// Dual-ring torque + power page: concentric arcs sharing the 270deg sweep.
+// Outer ring = torque (Nm, slate->amber->red), inner ring = power (PS, blue ramp).
+// White ticks mark session peaks (dyno-style); long-press resets them.
+void drawDualGauge(int fps){
+  canvas.fillSprite(TFT_BLACK);
+  const uint16_t TRACK=hex565(BR_GRAY_850);
+  float fT = constrain(viewTq/ENGINE_MAX_TQ, 0.0f, 1.0f);
+  float fP = constrain(viewPs/PS_MAX,        0.0f, 1.0f);
+
+  // both rings as precomputed quad fans (solid by construction, no per-frame trig)
+  for (int i=0;i<GSLICES;i++){
+    float sf=(i+0.5f)/GSLICES;
+    uint16_t cT = (sf<=fT)? grad3(BR_SLATE_300,BR_YELLOW_500,BR_RED_600,sf) : TRACK;
+    canvas.fillTriangle(dOI[i],dOJ[i], dOK[i],dOL[i], dOK[i+1],dOL[i+1], cT);
+    canvas.fillTriangle(dOI[i],dOJ[i], dOK[i+1],dOL[i+1], dOI[i+1],dOJ[i+1], cT);
+    uint16_t cP = (sf<=fP)? grad3(BR_BLUE_600,BR_BLUE_300,BR_BLUE_100,sf) : TRACK;
+    canvas.fillTriangle(dII[i],dIJ[i], dIK[i],dIL[i], dIK[i+1],dIL[i+1], cP);
+    canvas.fillTriangle(dII[i],dIJ[i], dIK[i+1],dIL[i+1], dII[i+1],dIJ[i+1], cP);
+  }
+  // anti-aliased rounded caps (start + leading edge, both rings)
+  { const int c1=(D_OUT1-D_IN1)/2, m1=(D_OUT1+D_IN1)/2, c2=(D_OUT2-D_IN2)/2, m2=(D_OUT2+D_IN2)/2;
+    int x,y;
+    polarM(A_START,m1,x,y);          canvas.fillSmoothCircle(x,y,c1,grad3(BR_SLATE_300,BR_YELLOW_500,BR_RED_600,0));
+    polarM(A_START-A_SWEEP,m1,x,y);  canvas.fillSmoothCircle(x,y,c1,TRACK);
+    if (fT>0.002f){ polarM(A_START-fT*A_SWEEP,m1,x,y); canvas.fillSmoothCircle(x,y,c1,grad3(BR_SLATE_300,BR_YELLOW_500,BR_RED_600,fT)); }
+    polarM(A_START,m2,x,y);          canvas.fillSmoothCircle(x,y,c2,grad3(BR_BLUE_600,BR_BLUE_300,BR_BLUE_100,0));
+    polarM(A_START-A_SWEEP,m2,x,y);  canvas.fillSmoothCircle(x,y,c2,TRACK);
+    if (fP>0.002f){ polarM(A_START-fP*A_SWEEP,m2,x,y); canvas.fillSmoothCircle(x,y,c2,grad3(BR_BLUE_600,BR_BLUE_300,BR_BLUE_100,fP)); }
+  }
+  // peak tick marks (white) on each ring
+  { uint16_t w=hex565(0xFFFFFF); int x0,y0,x1,y1;
+    float aT = A_START - constrain(peakTq/ENGINE_MAX_TQ,0.0f,1.0f)*A_SWEEP;
+    polarM(aT,D_IN1-2,x0,y0); polarM(aT,D_OUT1+2,x1,y1); canvas.drawLine(x0,y0,x1,y1,w);
+    float aP = A_START - constrain(peakPs/PS_MAX,0.0f,1.0f)*A_SWEEP;
+    polarM(aP,D_IN2-2,x0,y0); polarM(aP,D_OUT2+2,x1,y1); canvas.drawLine(x0,y0,x1,y1,w);
+  }
+
+  // center readout: torque big (Nm), power below (PS)
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(hex565(BR_SLATE_250));
+  canvas.drawString("TQ / PS", CX, CY-54);
+  canvas.setFont(&fonts::Font7); canvas.setTextSize(1);
+  canvas.setTextColor(grad3(BR_SLATE_300,BR_YELLOW_500,BR_RED_600,fT));
+  canvas.drawNumber((long)lroundf(viewTq), CX, CY-16);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(hex565(BR_SLATE_300));
+  canvas.drawString("Nm", CX, CY+10);
+  canvas.setFont(&fonts::Font4);
+  canvas.setTextColor(grad3(BR_BLUE_600,BR_BLUE_300,BR_BLUE_100,fP));
+  canvas.drawString(String((long)lroundf(viewPs))+" ps", CX, CY+36);
+
+  // page dots
+  int dotsY=CY+62, sp=14, x0=CX-(SETTINGS_PAGE)*sp/2;
+  for (int i=0;i<=SETTINGS_PAGE;i++){
+    if (i==DUAL_PAGE) canvas.fillCircle(x0+i*sp, dotsY, 3, hex565(BR_BLUE_300));
+    else              canvas.drawCircle(x0+i*sp, dotsY, 2, hex565(BR_SLATE_400));
+  }
+  // status / fps
+  canvas.setTextDatum(top_center); canvas.setFont(&fonts::Font2);
+  if (demoMode){ canvas.setTextColor(hex565(BR_BLUE_300)); canvas.drawString("DEMO", CX, 16); }
+  else { canvas.setTextColor(bleConnected?hex565(BR_GREEN_500):hex565(BR_RED_500));
+         canvas.drawString(bleConnected?"BLE":"NO BLE", CX, 16); }
+#if SHOW_FPS
+  if (fps>=0){ canvas.setTextDatum(bottom_center); canvas.setTextColor(hex565(BR_GRAY_700)); canvas.drawString(String(fps)+"fps", CX, 232); }
+#endif
+  drawDriveModeBadge(208);
+  // global alert ring (same promise as gauge pages: overheat etc. never missed)
+  if (g_alert && (millis()/350)%2==0){
+    uint16_t rd=hex565(BR_RED_600);
+    canvas.drawCircle(CX,CY,119,rd); canvas.drawCircle(CX,CY,118,rd); canvas.drawCircle(CX,CY,117,rd);
+  }
+  canvas.pushSprite(0,0);
 }
 
-// Settings page (6th swipe): logging on/off + status.
+// manually persist the RAM boot log to NVS (settings-page tap or serial 's').
+// Use when a connection failure happened: save in the car, analyze later at the PC.
+void saveBootLog(){
+  logBuf[logLen]=0;
+  prefs.putString("log", logBuf);
+  storedLogLen = logLen; logSavedFlag = true;
+  Serial.printf("[log] boot log saved to NVS (%u B)\n", (unsigned)logLen);
+}
+
+// CAN sniff test page: ATMA monitor on a target CAN id. Tap = start/stop.
+// Serial drives it live: f<hex>=set filter id, m=start, p=stop.
+void drawSniff(){
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setTextDatum(top_center);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(hex565(BR_SLATE_250));
+  canvas.drawString("CAN SNIFF", CX, 22);
+
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::Font4); canvas.setTextColor(hex565(BR_BLUE_300));
+  canvas.drawString(String("0x")+sniffId, CX, CY-40);
+
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(sniffing?hex565(BR_GREEN_500):hex565(BR_SLATE_400));
+  canvas.drawString(sniffing?"MONITORING":"tap to start", CX, CY-12);
+
+  // frame count + last frame (compact hex), useful even without serial
+  canvas.setTextColor(hex565(BR_SLATE_300));
+  canvas.drawString(String("frames ")+String((unsigned)sniffFrames), CX, CY+12);
+  canvas.setTextColor(hex565(BR_GRAY_700));
+  { char b[26]; strncpy(b, sniffLast, 24); b[24]=0; canvas.drawString(b, CX, CY+34); }
+
+  int dotsY=CY+62, sp=14, x0=CX-(SETTINGS_PAGE)*sp/2;
+  for (int i=0;i<=SETTINGS_PAGE;i++){
+    if (i==SNIFF_PAGE) canvas.fillCircle(x0+i*sp, dotsY, 3, hex565(BR_BLUE_300));
+    else               canvas.drawCircle(x0+i*sp, dotsY, 2, hex565(BR_SLATE_400));
+  }
+  canvas.setTextDatum(top_center); canvas.setTextColor(bleConnected?hex565(BR_GREEN_500):hex565(BR_RED_500));
+  canvas.drawString(bleConnected?"BLE":"NO BLE", CX, 4);
+  canvas.pushSprite(0,0);
+}
+
+// Settings page (last swipe): manual boot-log save + status.
 void drawSettings(){
   canvas.fillSprite(TFT_BLACK);
   canvas.setTextDatum(top_center);
   canvas.setFont(&fonts::Font2); canvas.setTextColor(hex565(BR_SLATE_250));
   canvas.drawString("SETTINGS", CX, 24);
 
-  // LOG toggle (big, tappable)
+  // SAVE LOG action (big, tappable). After saving shows confirmation.
   canvas.setTextDatum(middle_center); canvas.setFont(&fonts::Font4);
-  canvas.setTextColor(logEnabled?hex565(BR_GREEN_500):hex565(BR_SLATE_400));
-  canvas.drawString(logEnabled?"LOG: ON":"LOG: OFF", CX, CY-18);
+  canvas.setTextColor(logSavedFlag?hex565(BR_GREEN_500):hex565(BR_BLUE_300));
+  canvas.drawString(logSavedFlag?"LOG SAVED":"SAVE LOG", CX, CY-18);
 
   canvas.setFont(&fonts::Font2); canvas.setTextColor(hex565(BR_SLATE_300));
-  canvas.drawString("tap to toggle", CX, CY+18);
+  canvas.drawString("tap = save boot log", CX, CY+18);
 
-  // status line: capturing / saved bytes
-  char st[40];
-  if (logCapturing)      snprintf(st, sizeof(st), "capturing %u B", (unsigned)logLen);
-  else if (logEnabled)   snprintf(st, sizeof(st), "saved (reboot=dump)");
-  else                   snprintf(st, sizeof(st), "off");
+  // status: RAM capture state + stored size in NVS
+  char st[48];
+  snprintf(st, sizeof(st), "ram %u B%s  nvs %u B", (unsigned)logLen,
+           logCapturing?"*":"", (unsigned)storedLogLen);
   canvas.setTextColor(hex565(BR_GRAY_700)); canvas.drawString(st, CX, CY+44);
 
   // page dots
@@ -670,12 +912,12 @@ void setup(){
 
   // NVS: load logging flag, dump the previous session's saved log, arm a fresh capture
   prefs.begin("obdgauge", false);
-  logEnabled = prefs.getBool("logEn", false);
   { String prev = prefs.getString("log", "");
-    if (prev.length()){ Serial.println("\n===== STORED LOG (previous session) ====="); Serial.println(prev); Serial.println("===== END STORED LOG =====\n"); }
+    storedLogLen = prev.length();
+    if (storedLogLen){ Serial.println("\n===== STORED BOOT LOG (saved session) ====="); Serial.println(prev); Serial.println("===== END STORED LOG =====\n"); }
     else Serial.println("[log] no stored log"); }
-  Serial.printf("[log] logging %s\n", logEnabled?"ENABLED":"disabled");
-  if (logEnabled){ logCapturing=true; logStartMs=millis(); logLen=0; }
+  Serial.println("[log] boot capture ON  (serial: r=ram d=stored s=save x=erase)");
+  dlog("=== boot ===\n");                       // RAM capture is always armed from boot
 
   pinMode(PIN_BL, OUTPUT); digitalWrite(PIN_BL, HIGH);
 
@@ -695,6 +937,7 @@ void setup(){
   kf_coolant.init(20.0f, 0.01f,  0.002f, 2.0f);
   kf_boost.init  (0.0f,  0.1f,   0.02f,  5.0f);
   kf_timing.init (0.0f,  1.0f,   0.3f,   10.0f);
+  kf_load.init   (0.0f,  20.0f,  2.0f,   30.0f);   // engine load %, quick response
 
   bootCeremony();
 
@@ -718,7 +961,8 @@ void loop(){
   uint8_t ev = touchEvent();
   if (ev==G_SLIDE_LEFT)  { currentGauge=(currentGauge+1)%NPAGES; zbActive=false; pendingSingle=false; }
   else if (ev==G_SLIDE_RIGHT){ currentGauge=(currentGauge-1+NPAGES)%NPAGES; zbActive=false; pendingSingle=false; }
-  else if (ev==G_LONG)   { for (int i=0;i<NUM_GAUGES;i++) peak[i]=view_val[i]; pendingSingle=false; Serial.println("[touch] peak reset"); }
+  else if (ev==G_LONG)   { for (int i=0;i<NUM_GAUGES;i++) peak[i]=view_val[i];
+                           peakTq=viewTq; peakPs=viewPs; pendingSingle=false; Serial.println("[touch] peak reset"); }
   else if (ev==G_TAP){
     if (nowT - lastTapMs < DTAP_MS){          // ---- DOUBLE TAP ----
       pendingSingle=false; lastTapMs=0;
@@ -733,7 +977,8 @@ void loop(){
   // resolve a lone single-tap once the double-tap window passes
   if (pendingSingle && nowT - pendingTapMs >= DTAP_MS){
     pendingSingle=false;
-    if (currentGauge==SETTINGS_PAGE) setLogging(!logEnabled);       // settings: toggle logging
+    if (currentGauge==SETTINGS_PAGE) saveBootLog();                 // settings: save boot log
+    else if (currentGauge==SNIFF_PAGE) sniffCmd = sniffing?2:1;     // sniff: toggle monitor
     else if (zbActive) zbState=(disp_val[1]<ZB_ARM?ZB_ARMED:ZB_WAIT); // re-arm
     else { peakHold=!peakHold; Serial.printf("[touch] peakHold=%d\n", peakHold); }
   }
@@ -750,9 +995,10 @@ void loop(){
         if (nd_coolant){ kf_coolant.update(raw_coolant);       nd_coolant=false; }
         if (nd_boost)  { kf_boost.update(raw_boost);           nd_boost=false; }
         if (nd_timing) { kf_timing.update(raw_timing);         nd_timing=false; }
+        if (nd_load)   { kf_load.update(raw_load);             nd_load=false; }
         xSemaphoreGive(xMutex);
       }
-      kf_rpm.predict(dt); kf_speed.predict(dt); kf_coolant.predict(dt); kf_boost.predict(dt); kf_timing.predict(dt);
+      kf_rpm.predict(dt); kf_speed.predict(dt); kf_coolant.predict(dt); kf_boost.predict(dt); kf_timing.predict(dt); kf_load.predict(dt);
       disp_val[0]=max(0.0f, kf_rpm.x);
       disp_val[1]=max(0.0f, kf_speed.x);
       disp_val[2]=kf_coolant.x;
@@ -767,6 +1013,8 @@ void loop(){
       kf_coolant.init(0.0f, 0.01f,  0.002f, 2.0f);
       kf_boost.init  (0.0f, 0.1f,   0.02f,  5.0f);
       kf_timing.init (0.0f, 1.0f,   0.3f,   10.0f);
+      kf_load.init   (0.0f, 20.0f,  2.0f,   30.0f);
+      viewLoad=0;
       for (int i=0;i<NUM_GAUGES;i++){ disp_val[i]=0; peak[i]=0; }
     }
 
@@ -774,6 +1022,8 @@ void loop(){
     // decoupling smooth motion from the ~500ms measurement cadence (all gauges
     // eased so any is ready instantly on swipe).
     for (int i=0;i<NUM_GAUGES;i++) view_val[i] += (disp_val[i]-view_val[i])*VIEW_EASE;
+    { float dl = bleConnected ? constrain(kf_load.x, 0.0f, 100.0f) : 0.0f;
+      viewLoad += (dl - viewLoad)*VIEW_EASE; }
 
     // demo face: if BLE hasn't been up for >60s, animate synthetic values (phase-shifted
     // sine sweeps) so every gauge looks alive. Swipe still works to browse the styles.
@@ -785,7 +1035,15 @@ void loop(){
         float f = 0.5f + 0.5f*sinf(t*0.6f + i*1.2f);
         view_val[i] = GAUGES[i].minv + f*(GAUGES[i].maxv - GAUGES[i].minv);
       }
+      viewLoad = 50.0f + 50.0f*sinf(t*0.6f + 5*1.2f);   // dual page animates too
+      driveMode = DM_ECO + ((int)(t*0.25f))%5;          // cycle modes in demo
     }
+
+    // torque/power from eased load + rpm (마력 = PS): tq = maxTq*load%, ps = tq*rpm/7023
+    viewTq = ENGINE_MAX_TQ * viewLoad * 0.01f;
+    viewPs = viewTq * view_val[0] / 7023.0f;
+    if (viewTq > peakTq) peakTq = viewTq;
+    if (viewPs > peakPs) peakPs = viewPs;
 
     // peak-hold tracking + global warn/alert scan (coolant takes priority; off in demo)
     for (int i=0;i<NUM_GAUGES;i++) if (view_val[i] > peak[i]) peak[i] = view_val[i];
@@ -825,22 +1083,44 @@ void loop(){
       }
     }
 
-    // persist the first-minute diagnostic log to NVS (read it on next boot, no laptop needed)
-    if (logCapturing && !logFlushed && millis()-logStartMs >= LOG_WINDOW_MS){
-      logBuf[logLen]=0; prefs.putString("log", logBuf);
-      logCapturing=false; logFlushed=true;
-      Serial.printf("[log] saved %u bytes to NVS\n", (unsigned)logLen);
+    // stop RAM capture once the connection is clearly healthy: the success case would
+    // only flood the buffer with [rx] spam; failures keep capturing until buffer-full.
+    if (logCapturing && bleConnected && respCount>=10){
+      logAppend("[log] connected OK - capture stopped\n");
+      logCapturing=false;
+      Serial.println("[log] boot capture stopped (connection healthy)");
+    }
+
+    // serial commands (PC-side analysis): r=dump RAM, d=dump stored, s=save, x=erase
+    if (Serial.available()){
+      char c=Serial.read();
+      if (c=='r'){ logBuf[logLen]=0;
+        Serial.printf("\n===== RAM BOOT LOG (%u B%s) =====\n", (unsigned)logLen, logCapturing?", capturing":"");
+        Serial.print(logBuf); Serial.println("===== END ====="); }
+      else if (c=='d'){ String s=prefs.getString("log","");
+        Serial.printf("\n===== STORED BOOT LOG (%u B) =====\n", s.length());
+        if (s.length()) Serial.println(s); Serial.println("===== END ====="); }
+      else if (c=='s'){ saveBootLog(); }
+      else if (c=='x'){ prefs.remove("log"); storedLogLen=0; logSavedFlag=false; Serial.println("[log] stored log erased"); }
+      else if (c=='f'){ String id=Serial.readStringUntil('\n'); id.trim(); id.toUpperCase();
+                        if (id.length()){ strncpy(sniffId, id.c_str(), sizeof(sniffId)-1); sniffId[sizeof(sniffId)-1]=0; }
+                        Serial.printf("[can] filter id = %s (swipe to SNIFF page, m=start)\n", sniffId); }
+      else if (c=='m'){ currentGauge=SNIFF_PAGE; sniffCmd=1; Serial.println("[can] start requested (-> SNIFF page)"); }
+      else if (c=='p'){ sniffCmd=2; Serial.println("[can] stop requested"); }
+      else if (c=='h'){ Serial.println("[log] r/d/s/x=log  | [can] f<hex>=filter m=start p=stop (on SNIFF page)"); }
     }
 
     frames++;
     if (now-lastFps>=1000){ fps=frames; frames=0; lastFps=now;
-      Serial.printf("[run] gi=%d ble=%s%s rpm=%.0f SPD=%.1f cool=%.0f boost=%.2f tim=%.0f fps=%d\n",
+      Serial.printf("[run] gi=%d ble=%s%s rpm=%.0f SPD=%.1f load=%.0f dmRaw=%d mode=%s fps=%d\n",
                     currentGauge, bleConnected?"1":"0", demoMode?" DEMO":"",
-                    view_val[0], view_val[1], view_val[2], view_val[3], view_val[4], fps); }
+                    view_val[0], view_val[1], viewLoad, dmRaw, dmName(driveMode), fps); }
 
-    if (currentGauge==SETTINGS_PAGE) drawSettings();
-    else if (zbActive)               drawZB();
-    else                             drawGauge(currentGauge, view_val[currentGauge], fps);
+    if (currentGauge==SETTINGS_PAGE)  drawSettings();
+    else if (currentGauge==SNIFF_PAGE) drawSniff();
+    else if (currentGauge==DUAL_PAGE) drawDualGauge(fps);
+    else if (zbActive)                drawZB();
+    else                              drawGauge(currentGauge, view_val[currentGauge], fps);
   }
   vTaskDelay(1);
 }
