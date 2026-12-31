@@ -44,13 +44,20 @@
 #define SNIFF_PAGE     6       // 7th swipe page = CAN sniff test (ATMA monitor)
 #define RELAY_PAGE     7       // 8th swipe page = OBD relay (T-Deck link) on/off
 #define SETTINGS_PAGE  8       // 9th swipe page = settings menu
-#define SNIFF_BURST_MS 4000    // ATMA monitor window per start
+#define SNIFF_EMPTY_MS 3000    // monitor this long with no frame -> say so on the page
 
 // Drive-mode readout (always-on): ELM327 can't monitor + poll at once, so we briefly peek
 // the CAN bus for the drive-mode broadcast every few seconds, then resume PID polling.
 // DM_CAN_ID/DM_BYTE + the dmRaw->mode table are PROVISIONAL — confirm via the sniff page on
 // the real car (switch modes, note which byte/value changes) then fix DM_MAP below.
-#define DM_ENABLE      1
+//
+// OFF by default: on the target car (2023 G70 2.0T) the OBD port sits behind a gateway that
+// passes diagnostics but no broadcast frames, so the peek can never see a mode - it only
+// interrupts PID polling every 4 s (see RELAY.md). Build with -D DM_ENABLE=1 for a car
+// whose port does carry broadcast traffic, or for the mock adapter.
+#ifndef DM_ENABLE
+#define DM_ENABLE      0
+#endif
 #define DM_CAN_ID      "50C"   // CLU13 (opendbc: CF_Clu_DrivingModeSwi) — verify on car
 #define DM_BYTE        2       // data byte holding the mode value
 #define DM_POLL_MS     4000    // peek interval
@@ -101,7 +108,8 @@ enum { G_NONE=0x00, G_SLIDE_DOWN=0x01, G_SLIDE_UP=0x02, G_SLIDE_LEFT=0x03,
 //                       "!HOLD" takes it without sending anything.
 // DATA (notify)       : every byte the ELM327 sends, verbatim (CR-separated, '>' prompt).
 //                       While not held this is a passive tap of the gauge's own traffic.
-// STAT (read+notify)  : "v1 elm=1 hold=0 mon=0 q=0 drop=0 rx=1234" (ASCII, every 2 s + on change)
+// STAT (read+notify)  : "v1 elm=1 hold=0 mon=0 q=0 drop=0 rx=1234 mrx=0" (ASCII, every 2 s + on
+//                       change). New fields go at the END; keep it under 80 bytes (T-Deck buffer).
 #define RELAY_SVC_UUID   "0bd10001-7264-6f62-642d-72656c617900"
 #define RELAY_CMD_UUID   "0bd10002-7264-6f62-642d-72656c617900"
 #define RELAY_DATA_UUID  "0bd10003-7264-6f62-642d-72656c617900"
@@ -199,7 +207,8 @@ volatile uint32_t respCount=0;     // total OBD responses (debug)
 volatile bool     sniffing = false;      // ATMA stream active -> notifyCallback dumps raw
 volatile int      sniffCmd = 0;          // 0=idle, 1=start, 2=stop (set by touch/serial)
 char              sniffId[10] = "50C";   // CAN id filter for ATCRA (hex)
-volatile uint32_t sniffFrames = 0;
+volatile uint32_t sniffFrames = 0;       // CAN frames since the last start
+volatile bool     sniffEmpty = false;    // last/current run saw no frame for SNIFF_EMPTY_MS
 char              sniffLast[48] = "-";   // last captured frame (for on-screen display)
 String            sniffAcc = "";         // line accumulator
 
@@ -222,6 +231,8 @@ volatile bool     relayHold    = false;   // T-Deck owns the dongle; gauge polli
 volatile bool     relayMon     = false;   // T-Deck started a monitor (ATMA/ATMR/ATMT)
 volatile uint16_t relayMtu     = 23;
 volatile uint32_t relayRx = 0, relayDrop = 0;       // bytes forwarded / dropped (ring full)
+volatile uint32_t relayMrx = 0;           // bytes the dongle sent since the T-Deck's last command
+                                          // (dropped ones included; hold only, a bare CR does not reset)
 BLEServer*         rlSrv  = nullptr;
 BLECharacteristic* rlCmd  = nullptr;
 BLECharacteristic* rlData = nullptr;
@@ -293,16 +304,21 @@ void parseOBDResponse(String r){
 // =============================================================================
 //  BLE client (reused from obd_drive.ino)
 // =============================================================================
+// A monitor line that is a CAN frame is pure hex; "STOPPED", "CAN ERROR", "BUFFER FULL"... are not.
+static bool isHexLine(const String& l){
+  for (size_t i=0;i<l.length();i++) if (!isxdigit((unsigned char)l[i])) return false;
+  return l.length()>0;
+}
 static void notifyCallback(BLERemoteCharacteristic*, uint8_t* d, size_t len, bool){
   if (relayConn) rlPush(d, len);                   // relay: T-Deck sees every byte, verbatim
-  if (relayHold){ lastRespMs=millis(); return; }   // T-Deck owns the dongle: not ours to parse
+  if (relayHold){ relayMrx = relayMrx + (uint32_t)len; lastRespMs=millis(); return; }   // T-Deck owns the dongle: not ours to parse
   if (sniffing || dmMonitoring){                   // ATMA monitor: raw CAN frames
     for (size_t i=0;i<len;i++){ char c=(char)d[i];
       if (c=='\r' || c=='\n' || c=='>'){
         sniffAcc.trim();
         if (sniffAcc.length()>=3 && sniffAcc!="OK"){
           if (sniffing){
-            sniffFrames++;
+            if (isHexLine(sniffAcc)){ sniffFrames = sniffFrames + 1; sniffEmpty=false; }
             strncpy(sniffLast, sniffAcc.c_str(), sizeof(sniffLast)-1); sniffLast[sizeof(sniffLast)-1]=0;
             dlog("[can] %s\n", sniffAcc.c_str());
           }
@@ -420,7 +436,7 @@ void relayInit(){
   rlData = svc->createCharacteristic(RELAY_DATA_UUID, BLECharacteristic::PROPERTY_NOTIFY);
   rlStat = svc->createCharacteristic(RELAY_STAT_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   rlCmd->setCallbacks(new RelayCmdCB());
-  rlStat->setValue("v1 elm=0 hold=0 mon=0 q=0 drop=0 rx=0");
+  rlStat->setValue("v1 elm=0 hold=0 mon=0 q=0 drop=0 rx=0 mrx=0");
   svc->start();
   BLEAdvertising* adv = BLEDevice::getAdvertising();
   adv->addServiceUUID(RELAY_SVC_UUID);
@@ -433,9 +449,10 @@ void relayInit(){
 }
 static void relayStatus(){
   if (!rlStat) return;
-  char st[72];
-  snprintf(st, sizeof(st), "v1 elm=%d hold=%d mon=%d q=%u drop=%lu rx=%lu", bleConnected?1:0, relayHold?1:0,
-           relayMon?1:0, (unsigned)((rlQh + RL_QN - rlQt) % RL_QN), (unsigned long)relayDrop, (unsigned long)relayRx);
+  char st[80];
+  snprintf(st, sizeof(st), "v1 elm=%d hold=%d mon=%d q=%u drop=%lu rx=%lu mrx=%lu", bleConnected?1:0, relayHold?1:0,
+           relayMon?1:0, (unsigned)((rlQh + RL_QN - rlQt) % RL_QN), (unsigned long)relayDrop, (unsigned long)relayRx,
+           (unsigned long)(relayHold?relayMrx:0));
   rlStat->setValue(st);
   if (relayConn) rlStat->notify();
 }
@@ -475,7 +492,7 @@ bool relayService(){
     if (!relayHold){                                    // first command takes the dongle
       if (sniffing || dmMonitoring){ pTxChar->writeValue((uint8_t*)"\r",1); sniffing=false; dmMonitoring=false; sniffCmd=0; }
       vTaskDelay(150/portTICK_PERIOD_MS);               // let our own pending reply drain first
-      relayHold=true; relayMon=false;
+      relayMrx=0; relayHold=true; relayMon=false;
       Serial.println("[relay] T-Deck took the dongle (gauge polling paused)");
       if (c.b[0]=='!'){ rlQt = (rlQt+1) % RL_QN; continue; }
     }
@@ -487,6 +504,7 @@ bool relayService(){
       { char u[8]; uint8_t k=0; for (uint8_t i=0;i<n && k<7;i++) if (out[i]!=' ') u[k++]=toupper((unsigned char)out[i]); u[k]=0;
         relayMon = !strncmp(u,"ATMA",4) || !strncmp(u,"ATMR",4) || !strncmp(u,"ATMT",4) || !strncmp(u,"STM",3); }
       out[n++]='\r';
+      relayMrx=0;                                       // before the write: the reply can be quick
       pTxChar->writeValue((uint8_t*)out, n);
       lastTx=millis();
     }
@@ -552,14 +570,20 @@ void bleTask(void*){
     }
     // --- CAN sniff (ATMA monitor) — only while the sniff page is on screen ---
     if (bleConnected && currentGauge==SNIFF_PAGE){
+      static uint32_t sniffT0=0;
+      lastRespMs=millis();     // no PIDs are polled here: silence is not a stall (linkDown still counts)
       if (sniffCmd==1 && !sniffing){                       // START
         sendOBD((String("ATCRA ")+sniffId).c_str()); vTaskDelay(90/portTICK_PERIOD_MS);
+        sniffFrames=0; sniffEmpty=false; strcpy(sniffLast,"-"); sniffT0=millis();
         sniffing=true; sniffAcc=""; sendOBD("ATMA");
         Serial.printf("[can] ATMA start (filter %s)\n", sniffId); sniffCmd=0;
       } else if (sniffCmd==2 && sniffing){                 // STOP
         if (pTxChar) pTxChar->writeValue((uint8_t*)"\r",1); // any byte stops ATMA
         sniffing=false; vTaskDelay(60/portTICK_PERIOD_MS); sendOBD("ATAR");
         Serial.println("[can] ATMA stop"); sniffCmd=0;
+      } else if (sniffing && !sniffEmpty && sniffFrames==0 && millis()-sniffT0 > SNIFF_EMPTY_MS){
+        sniffEmpty=true;
+        Serial.printf("[can] no 0x%s frames in %d ms - no bus traffic on this port? (gateway)\n", sniffId, SNIFF_EMPTY_MS);
       }
       vTaskDelay(15/portTICK_PERIOD_MS); continue;          // no PID polling on sniff page
     } else if (sniffing){                                   // left the page -> stop monitor
@@ -750,14 +774,14 @@ static uint16_t palColor(int gi, float frac){ const Pal& p = PALS[gi]; return gr
 
 // drive-mode name + color
 static const char* dmName(int m){ switch(m){ case DM_ECO:return"ECO"; case DM_COMFORT:return"COMFORT";
-  case DM_SPORT:return"SPORT"; case DM_CUSTOM:return"CUSTOM"; case DM_SPORTP:return"SPORT+"; default:return"MODE ?"; } }
+  case DM_SPORT:return"SPORT"; case DM_CUSTOM:return"CUSTOM"; case DM_SPORTP:return"SPORT+"; default:return"-"; } }
 static uint16_t dmColor(int m){ switch(m){
   case DM_ECO:return hex565(BR_GREEN_500); case DM_COMFORT:return hex565(BR_BLUE_300);
   case DM_SPORT:return hex565(BR_RED_500); case DM_CUSTOM:return hex565(BR_VIOLET_500);
   case DM_SPORTP:return hex565(BR_RED_600); default:return hex565(BR_SLATE_400); } }
 // bottom-center drive-mode pill (shown on all gauge pages)
 void drawDriveModeBadge(int y){
-  if (!bleConnected && !demoMode) return;
+  if (driveMode==DM_UNKNOWN || (!bleConnected && !demoMode)) return;   // nothing known: show nothing
   canvas.setFont(&fonts::Font2); canvas.setTextDatum(bottom_center); canvas.setTextColor(dmColor(driveMode));
   canvas.drawString(String("< ")+dmName(driveMode)+" >", CX, y);
 }
@@ -1013,8 +1037,14 @@ void drawSniff(){
   // frame count + last frame (compact hex), useful even without serial
   canvas.setTextColor(hex565(BR_SLATE_300));
   canvas.drawString(String("frames ")+String((unsigned)sniffFrames), CX, CY+12);
-  canvas.setTextColor(hex565(BR_GRAY_700));
-  { char b[26]; strncpy(b, sniffLast, 24); b[24]=0; canvas.drawString(b, CX, CY+34); }
+  if (sniffEmpty && !relayHold){        // link is fine, the port is just silent: not a fault
+    canvas.setTextColor(hex565(BR_YELLOW_500));
+    canvas.drawString(String("no 0x")+sniffId+" frames", CX, CY+30);
+    canvas.drawString("no bus traffic? (gateway)", CX, CY+46);
+  } else {
+    canvas.setTextColor(hex565(BR_GRAY_700));
+    char b[26]; strncpy(b, sniffLast, 24); b[24]=0; canvas.drawString(b, CX, CY+34);
+  }
 
   int dotsY=CY+62, sp=14, x0=CX-(SETTINGS_PAGE)*sp/2;
   for (int i=0;i<=SETTINGS_PAGE;i++){
@@ -1255,7 +1285,8 @@ void loop(){
 
     // demo face: if BLE hasn't been up for >60s, animate synthetic values (phase-shifted
     // sine sweeps) so every gauge looks alive. Swipe still works to browse the styles.
-    if (bleConnected){ noBleSince = now; demoMode = false; }
+    if (bleConnected){ if (demoMode) driveMode = DM_UNKNOWN;   // demo's fake mode must not outlive it
+                       noBleSince = now; demoMode = false; }
     else if (now - noBleSince > DEMO_AFTER_MS) demoMode = true;
     if (demoMode){
       float t = now/1000.0f;
@@ -1264,7 +1295,9 @@ void loop(){
         view_val[i] = GAUGES[i].minv + f*(GAUGES[i].maxv - GAUGES[i].minv);
       }
       viewLoad = 50.0f + 50.0f*sinf(t*0.6f + 5*1.2f);   // dual page animates too
+#if DM_ENABLE
       driveMode = DM_ECO + ((int)(t*0.25f))%5;          // cycle modes in demo
+#endif
     }
 
     // torque/power from eased load + rpm (마력 = PS): tq = maxTq*load%, ps = tq*rpm/7023
