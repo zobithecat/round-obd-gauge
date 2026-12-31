@@ -82,11 +82,22 @@ class ServerCallbacks : public BLEServerCallbacks {
   }
 };
 
+// --- CAN sniff (ATMA) emulation ---
+bool     atmaActive = false;
+String   craFilter  = "";
+uint8_t  mockDriveMode = 0;   // 0=eco 1=comfort 2=sport 3=custom (key 'z' cycles)
+uint8_t  mockBelt = 1;        // 1=fastened 0=unfastened (key 'b' toggles)
+unsigned long lastFrame = 0;
+
 class TxCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pCharacteristic) {
     String value = pCharacteristic->getValue().c_str();
+    // any byte while monitoring stops ATMA (real ELM327 behavior) -- the gauge sends "\r"
+    // A real ELM327 drops the interrupting byte and answers with a bare prompt.
+    if (atmaActive) { atmaActive=false; Serial.println("⏹ ATMA stopped");
+                      pCharRx->setValue(">"); pCharRx->notify(); return; }
     value.trim();
-    
+
     if (value.length() > 0) {
       Serial.print("📥 RX: ");
       Serial.println(value);
@@ -125,6 +136,21 @@ String processCommand(String cmd) {
 }
 
 String processATCommand(String cmd) {
+  // ATCRA xxx - CAN receive filter (store id)
+  if (cmd.startsWith("ATCRA")) {
+    craFilter = cmd.substring(5); craFilter.trim();
+    Serial.printf("🔎 CRA filter = '%s'\n", craFilter.c_str());
+    return "OK";
+  }
+  // ATAR - reset CAN filter
+  if (cmd == "ATAR") { craFilter = ""; return "OK"; }
+  // ATMA - monitor all: start streaming CAN frames, no immediate prompt
+  if (cmd == "ATMA") {
+    atmaActive = true; lastFrame = 0;
+    Serial.println("▶ ATMA monitor start");
+    return "";   // no response; loop() streams frames
+  }
+
   // ATZ - 리셋
   if (cmd == "ATZ" || cmd == "AT Z") {
     echoOn = true;
@@ -403,6 +429,15 @@ void handleSerialCommand() {
         simData.coolantTemp = 90;
         Serial.println("🚗 모드: 과열 시나리오");
         break;
+      case 'z':
+        mockDriveMode = (mockDriveMode + 1) % 5;
+        Serial.printf("🅜 드라이브모드 = %d (%s)\n", mockDriveMode,
+          mockDriveMode==0?"ECO":mockDriveMode==1?"COMFORT":mockDriveMode==2?"SPORT":mockDriveMode==3?"CUSTOM":"SPORT+");
+        break;
+      case 'b':
+        mockBelt ^= 1;
+        Serial.printf("🅑 안전벨트 = %s\n", mockBelt?"착용":"해제");
+        break;
       case 'q':
         fuelOctane = OCT_LOW;
         Serial.println("⛽ 연료: 저급 (LOW octane)");
@@ -480,10 +515,43 @@ void setup() {
   Serial.println("\n'h' 입력하면 명령어 도움말 표시\n");
 }
 
+// stream fake CAN frames while ATMA is active (emulates a real bus broadcast)
+void streamCanFrames() {
+  if (!atmaActive || !deviceConnected) return;
+  if (millis() - lastFrame < 100) return;   // ~10 frames/s
+  lastFrame = millis();
+  char frame[40];
+  // No ATCRA filter = the whole (fake) bus: rotate through every id we know, so a
+  // monitor on the other end has several rows to tabulate. With a filter, only that id.
+  static const char* IDS[] = { "50C", "541", "316", "329" };
+  static uint8_t rot = 0;
+  String want = craFilter;
+  if (!want.length()) { want = IDS[rot]; rot = (rot + 1) % 4; }
+  if (want == "541") {
+    // CGW1 0x541: driver seat-belt switch in byte1 low 2 bits (1=fastened here)
+    sprintf(frame, "541 %02X 00 00 00 00 00 00", mockBelt & 0x03);
+  } else if (want == "50C") {
+    // CLU13 0x50C: drive mode in data byte 2 (0=Eco 1=Comfort 2=Sport 3=Custom 4=Sport+)
+    sprintf(frame, "50C 00 00 %02X 00 00 00 00 00", mockDriveMode);
+  } else if (want == "316") {
+    // EMS11 0x316: engine rpm*4 in bytes 2..3 (LE), vehicle speed in byte 6 - moves all the time
+    uint16_t r4 = simData.rpm * 4;
+    sprintf(frame, "316 05 %02X %02X %02X %02X 00 %02X 7F", simData.throttle, r4 & 0xFF, (r4 >> 8) & 0xFF,
+            simData.throttle, simData.speed);
+  } else if (want == "329") {
+    // EMS12 0x329: coolant temp raw in byte 1 ((C+48)/0.75), a slow mover
+    sprintf(frame, "329 40 %02X 80 00 00 00 00 14", (uint8_t)((simData.coolantTemp + 48) * 4 / 3));
+  } else return;   // filtered on an id nobody sends: a silent bus, like the real thing
+  String f = String(frame) + "\r";
+  pCharRx->setValue(f.c_str());
+  pCharRx->notify();
+}
+
 void loop() {
   // 시리얼 명령 처리
   handleSerialCommand();
-  
+  streamCanFrames();
+
   // 시뮬레이션 업데이트
   updateSimulation();
   

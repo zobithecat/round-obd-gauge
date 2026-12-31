@@ -53,6 +53,11 @@ pio run -d mock_icar_pro -e esp32s3_uart  -t upload   # CH340 UART S3 (16MB)
 `1`/`2`/`3`/`4` = 공회전 / 주행 / 스포츠 / 과열 · `q`/`w`/`e` = 저급/일반/고급 연료 ·
 `s` = 상태 · `h` = 도움말
 
+## T-Deck 중계 (RELAY)
+
+게이지가 ELM327 동글을 T-Deck으로 중계해, T-Deck의 CAN 앱에서 CAN 트래픽을 볼 수 있다.
+기본은 꺼짐. 켜는 법과 GATT 규격, 책상 테스트는 [round_obd_gauge/RELAY.md](round_obd_gauge/RELAY.md) 참고.
+
 ## 하드웨어 메모
 
 - 디스플레이 GC9A01: SCLK=6 MOSI=7 DC=2 CS=10, 백라이트=GPIO3, `invert=true`
